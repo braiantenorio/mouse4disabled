@@ -5,7 +5,7 @@
 
 float MIN_SENSITIVITY = 25.0;
 float MAX_SENSITIVITY = 35.0;
-float ACCEL_THRESHOLD = 2.0; //1.5
+float ACCEL_THRESHOLD = 2.0;  //1.5
 
 float SMOOTHING_ALPHA = 0.2;
 float GYRO_DEADZONE = 0.01;
@@ -30,15 +30,17 @@ GestureState gestureState = IDLE;
 float gestureAngle = 0.0;  // grados
 int gestureDirection = 0;
 unsigned long lastClickTime = 0;
+bool mouseButtonHeld = false;
+unsigned long buttonHoldStartTime = 0;
+const unsigned long ENABLE_MOVEMENT_AFTER = 1500;  // 2 segundos
 
 const float DELTA_TIME = 0.01;  // 10 ms
-const float START_THRESHOLD = 1.2;
+const float START_THRESHOLD = 1.0;
 const float CLICK_ANGLE = 18.0;
 const float RETURN_ANGLE = 5.0;
 const float RETURN_SPEED = -0.3;
-const float DOMINANCE_FACTOR = 1.5;
+const float DOMINANCE_FACTOR = 1.25;
 const unsigned long CLICK_COOLDOWN = 1000;
-
 
 // tasks
 TaskHandle_t MouseTaskHandle = NULL;
@@ -66,7 +68,6 @@ void calibrateGyro() {
   gyroY_offset = sumY / samples;
   gyroZ_offset = sumZ / samples;
 }
-
 
 void mouseTask(void *pvParameters) {
 
@@ -117,40 +118,76 @@ void mouseTask(void *pvParameters) {
 
         if (gestureAngle >= CLICK_ANGLE && millis() - lastClickTime >= CLICK_COOLDOWN) {
 
-          //bleMouse.click(MOUSE_LEFT);
-
           if (gestureDirection > 0)
-            bleMouse.click(MOUSE_LEFT);
+            bleMouse.press(MOUSE_LEFT);
           else
-            bleMouse.click(MOUSE_RIGHT);
+            bleMouse.press(MOUSE_RIGHT);
 
           lastClickTime = millis();
+
+          mouseButtonHeld = true; // podria moverlo a otro estado 
+
+          buttonHoldStartTime = millis();
 
           gestureState = WAIT_RETURN;
         }
 
         break;
 
-      case WAIT_RETURN:  // cambiar cooldown?
+      case WAIT_RETURN:
 
-        gestureAngle -= abs(rawY) * DELTA_TIME * 180.0 / PI;
+        if (yDominant) {
+          gestureAngle -= abs(rawY) * DELTA_TIME * 180.0 / PI;
 
-        // Esperar a volver cerca del origen
-        if (gestureDirection > 0) {
-          // El gesto fue positivo, así que el regreso debe ser negativo.
-          if (gestureAngle <= RETURN_ANGLE && rawY < RETURN_SPEED)
-            gestureState = IDLE;
-        } else {
-          // El gesto fue negativo, así que el regreso debe ser positivo.
-          if (gestureAngle <= RETURN_ANGLE && rawY > -RETURN_SPEED)
-            gestureState = IDLE;
         }
+        bool returned = false;
+
+        if (gestureDirection > 0) {
+          // El gesto fue positivo, el regreso debe ser negativo.
+          if (gestureAngle <= RETURN_ANGLE && rawY < RETURN_SPEED) {
+            returned = true;
+          }
+        } else {
+          // El gesto fue negativo, el regreso debe ser positivo.
+          if (gestureAngle <= RETURN_ANGLE && rawY > -RETURN_SPEED) {
+            returned = true;
+          }
+        }
+
+        if (returned) {
+
+          if (mouseButtonHeld) {
+            if (gestureDirection > 0)
+              bleMouse.release(MOUSE_LEFT);
+            else
+              bleMouse.release(MOUSE_RIGHT);
+
+            mouseButtonHeld = false;
+          }
+
+          gestureState = IDLE;
+        }
+
         break;
     }
 
     // --- Movimiento del cursor (solo si no hay gesto activo) ---
     float activeX = 0, activeY = 0;
+
+    bool allowMovement = false;
+
+    // Movimiento normal
     if (gestureState == IDLE) {
+      allowMovement = true;
+    }
+
+    // Si el botón lleva mantenido suficiente tiempo,
+    // permitimos mover el mouse aunque siga presionado.
+    if (mouseButtonHeld && millis() - buttonHoldStartTime >= ENABLE_MOVEMENT_AFTER) {
+      allowMovement = true;
+    }
+
+    if (allowMovement) {
       activeX = rawZ;
       activeY = rawX;
     }
@@ -175,7 +212,7 @@ void mouseTask(void *pvParameters) {
     if (INVERT_X) finalX = -finalX;
     if (INVERT_Y) finalY = -finalY;
 
-    if (gestureState == IDLE && (finalX != 0 || finalY != 0)) {
+    if (allowMovement && (finalX != 0 || finalY != 0)) {
       bleMouse.move(finalX, finalY);
     }
 
