@@ -5,19 +5,35 @@
 
 float MIN_SENSITIVITY = 25.0;
 float MAX_SENSITIVITY = 35.0;
-float ACCEL_THRESHOLD = 2.0;  //1.5
-
+float ACCEL_THRESHOLD = 2.0;
 float SMOOTHING_ALPHA = 0.2;
 float GYRO_DEADZONE = 0.01;
-
 bool INVERT_X = true;
 bool INVERT_Y = false;
+
+const float DELTA_TIME = 0.01; 
+const float START_THRESHOLD = 1.0;
+const float CLICK_ANGLE = 18.0;
+const float RETURN_ANGLE = 5.0;
+const float RETURN_SPEED = -0.3;
+const float DOMINANCE_FACTOR = 1.25;
+const unsigned long CLICK_COOLDOWN = 1000;
+const unsigned long ENABLE_MOVEMENT_AFTER = 1500; 
 
 Adafruit_MPU6050 mpu;
 BleMouse bleMouse("ESP32 Air Mouse");
 
-float gyroX_offset = 0, gyroY_offset = 0, gyroZ_offset = 0;
-float smoothX = 0, smoothY = 0;
+float gyroX_offset = 0;
+float gyroY_offset = 0;
+float gyroZ_offset = 0;
+
+float rawX = 0;
+float rawY = 0;
+float rawZ = 0;
+
+float smoothX = 0;
+float smoothY = 0;
+
 
 enum GestureState {
   IDLE,
@@ -27,23 +43,33 @@ enum GestureState {
 
 GestureState gestureState = IDLE;
 
-float gestureAngle = 0.0;  // grados
+float gestureAngle = 0.0; 
 int gestureDirection = 0;
+
 unsigned long lastClickTime = 0;
+
 bool mouseButtonHeld = false;
 unsigned long buttonHoldStartTime = 0;
-const unsigned long ENABLE_MOVEMENT_AFTER = 1500;  // 2 segundos
 
-const float DELTA_TIME = 0.01;  // 10 ms
-const float START_THRESHOLD = 1.0;
-const float CLICK_ANGLE = 18.0;
-const float RETURN_ANGLE = 5.0;
-const float RETURN_SPEED = -0.3;
-const float DOMINANCE_FACTOR = 1.25;
-const unsigned long CLICK_COOLDOWN = 1000;
+enum MouseAction {
+  NONE,
+  LEFT_PRESS,
+  LEFT_RELEASE,
+  RIGHT_PRESS,
+  RIGHT_RELEASE
+};
 
-// tasks
-TaskHandle_t MouseTaskHandle = NULL;
+struct MouseOutput {
+  int moveX;
+  int moveY;
+  MouseAction action;
+};
+
+volatile MouseOutput mouseOutput = {
+  0,
+  0,
+  NONE
+};
 
 float mapFloat(float x, float in_min, float in_max, float out_min, float out_max) {
   return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
@@ -69,28 +95,26 @@ void calibrateGyro() {
   gyroZ_offset = sumZ / samples;
 }
 
-void mouseTask(void *pvParameters) {
-
+void dataCollectionTask(void *pvParameters) {
   while (true) {
-    if (!bleMouse.isConnected()) {
-      vTaskDelay(pdMS_TO_TICKS(100));
-      continue;
-    }
 
     sensors_event_t a, g, temp;
     mpu.getEvent(&a, &g, &temp);
 
-    float rawX = g.gyro.x - gyroX_offset;
-    float rawY = g.gyro.y - gyroY_offset;
-    float rawZ = g.gyro.z - gyroZ_offset;
+    rawX = g.gyro.x - gyroX_offset;
+    rawY = g.gyro.y - gyroY_offset;
+    rawZ = g.gyro.z - gyroZ_offset;
 
     if (abs(rawX) < GYRO_DEADZONE) rawX = 0;
     if (abs(rawY) < GYRO_DEADZONE) rawY = 0;
     if (abs(rawZ) < GYRO_DEADZONE) rawZ = 0;
 
-    // -------------------------
-    // Detección del gesto
-    // -------------------------
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void processingTask(void *pvParameters) {
+  while (true) {
 
     bool yDominant =
       abs(rawY) > START_THRESHOLD && abs(rawY) > abs(rawX) * DOMINANCE_FACTOR && abs(rawY) > abs(rawZ) * DOMINANCE_FACTOR;
@@ -110,7 +134,6 @@ void mouseTask(void *pvParameters) {
       case ROTATING:
         gestureAngle += abs(rawY) * DELTA_TIME * 180.0 / PI;
 
-        // Cancelar si dejó de ser dominante
         if (!yDominant) {
           gestureState = IDLE;
           break;
@@ -119,13 +142,13 @@ void mouseTask(void *pvParameters) {
         if (gestureAngle >= CLICK_ANGLE && millis() - lastClickTime >= CLICK_COOLDOWN) {
 
           if (gestureDirection > 0)
-            bleMouse.press(MOUSE_LEFT);
+            mouseOutput.action = LEFT_PRESS;
           else
-            bleMouse.press(MOUSE_RIGHT);
+            mouseOutput.action = RIGHT_PRESS;
 
           lastClickTime = millis();
 
-          mouseButtonHeld = true; // podria moverlo a otro estado 
+          mouseButtonHeld = true;
 
           buttonHoldStartTime = millis();
 
@@ -138,8 +161,8 @@ void mouseTask(void *pvParameters) {
 
         if (yDominant) {
           gestureAngle -= abs(rawY) * DELTA_TIME * 180.0 / PI;
-
         }
+
         bool returned = false;
 
         if (gestureDirection > 0) {
@@ -158,9 +181,9 @@ void mouseTask(void *pvParameters) {
 
           if (mouseButtonHeld) {
             if (gestureDirection > 0)
-              bleMouse.release(MOUSE_LEFT);
+              mouseOutput.action = LEFT_RELEASE;
             else
-              bleMouse.release(MOUSE_RIGHT);
+              mouseOutput.action = RIGHT_RELEASE;
 
             mouseButtonHeld = false;
           }
@@ -171,12 +194,10 @@ void mouseTask(void *pvParameters) {
         break;
     }
 
-    // --- Movimiento del cursor (solo si no hay gesto activo) ---
     float activeX = 0, activeY = 0;
 
     bool allowMovement = false;
 
-    // Movimiento normal
     if (gestureState == IDLE) {
       allowMovement = true;
     }
@@ -212,14 +233,57 @@ void mouseTask(void *pvParameters) {
     if (INVERT_X) finalX = -finalX;
     if (INVERT_Y) finalY = -finalY;
 
-    if (allowMovement && (finalX != 0 || finalY != 0)) {
-      bleMouse.move(finalX, finalY);
-    }
+    mouseOutput.moveX = finalX;
+    mouseOutput.moveY = finalY;
 
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
+
+void sendTask(void *pvParameters) {
+
+  while (true) {
+    if (!bleMouse.isConnected()) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    if (mouseOutput.moveX != 0 || mouseOutput.moveY != 0) {
+      bleMouse.move(
+        mouseOutput.moveX,
+        mouseOutput.moveY);
+    }
+
+    switch (mouseOutput.action) {
+
+      case LEFT_PRESS:
+        bleMouse.press(MOUSE_LEFT);
+        mouseOutput.action = NONE;
+        break;
+
+      case LEFT_RELEASE:
+        bleMouse.release(MOUSE_LEFT);
+        mouseOutput.action = NONE;
+        break;
+
+      case RIGHT_PRESS:
+        bleMouse.press(MOUSE_RIGHT);
+        mouseOutput.action = NONE;
+        break;
+
+      case RIGHT_RELEASE:
+        bleMouse.release(MOUSE_RIGHT);
+        mouseOutput.action = NONE;
+        break;
+
+      case NONE:
+        break;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -242,12 +306,30 @@ void setup() {
   bleMouse.begin();
 
   xTaskCreatePinnedToCore(
-    mouseTask,
-    "MouseTask",
+    dataCollectionTask,
+    "DataCollectionTask",
+    2048,
+    NULL,
+    1,
+    NULL,
+    1);
+
+  xTaskCreatePinnedToCore(
+    processingTask,
+    "ProcessingTask",
     4096,
     NULL,
     1,
-    &MouseTaskHandle,
+    NULL,
+    1);
+
+  xTaskCreatePinnedToCore(
+    sendTask,
+    "SendTask",
+    4096,
+    NULL,
+    1,
+    NULL,
     1);
 }
 
