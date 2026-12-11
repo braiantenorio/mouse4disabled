@@ -11,14 +11,14 @@ float GYRO_DEADZONE = 0.01;
 bool INVERT_X = true;
 bool INVERT_Y = false;
 
-const float DELTA_TIME = 0.01; 
+const float DELTA_TIME = 0.01;
 const float START_THRESHOLD = 1.0;
 const float CLICK_ANGLE = 18.0;
 const float RETURN_ANGLE = 5.0;
 const float RETURN_SPEED = -0.3;
 const float DOMINANCE_FACTOR = 1.25;
 const unsigned long CLICK_COOLDOWN = 1000;
-const unsigned long ENABLE_MOVEMENT_AFTER = 1500; 
+const unsigned long ENABLE_MOVEMENT_AFTER = 1500;
 
 Adafruit_MPU6050 mpu;
 BleMouse bleMouse("ESP32 Air Mouse");
@@ -43,12 +43,11 @@ enum GestureState {
 
 GestureState gestureState = IDLE;
 
-float gestureAngle = 0.0; 
+float gestureAngle = 0.0;
 int gestureDirection = 0;
 
 unsigned long lastClickTime = 0;
 
-bool mouseButtonHeld = false;
 unsigned long buttonHoldStartTime = 0;
 
 enum MouseAction {
@@ -96,6 +95,10 @@ void calibrateGyro() {
 }
 
 void dataCollectionTask(void *pvParameters) {
+
+  
+    TickType_t xNextWakeTime  = xTaskGetTickCount();
+    const TickType_t xPeriod = pdMS_TO_TICKS(10);
   while (true) {
 
     sensors_event_t a, g, temp;
@@ -109,11 +112,16 @@ void dataCollectionTask(void *pvParameters) {
     if (abs(rawY) < GYRO_DEADZONE) rawY = 0;
     if (abs(rawZ) < GYRO_DEADZONE) rawZ = 0;
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    //vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelayUntil( &xNextWakeTime, xPeriod);
+
   }
 }
 
 void processingTask(void *pvParameters) {
+  
+    TickType_t xNextWakeTime  = xTaskGetTickCount();
+    const TickType_t xPeriod = pdMS_TO_TICKS(10);
   while (true) {
 
     bool yDominant =
@@ -121,8 +129,6 @@ void processingTask(void *pvParameters) {
 
     switch (gestureState) {
       case IDLE:
-        gestureAngle = 0;
-
         if (yDominant) {
           gestureDirection = (rawY > 0) ? 1 : -1;
           gestureAngle = 0;
@@ -148,7 +154,6 @@ void processingTask(void *pvParameters) {
 
           lastClickTime = millis();
 
-          mouseButtonHeld = true;
 
           buttonHoldStartTime = millis();
 
@@ -179,14 +184,11 @@ void processingTask(void *pvParameters) {
 
         if (returned) {
 
-          if (mouseButtonHeld) {
-            if (gestureDirection > 0)
-              mouseOutput.action = LEFT_RELEASE;
-            else
-              mouseOutput.action = RIGHT_RELEASE;
+          if (gestureDirection > 0)
+            mouseOutput.action = LEFT_RELEASE;
+          else
+            mouseOutput.action = RIGHT_RELEASE;
 
-            mouseButtonHeld = false;
-          }
 
           gestureState = IDLE;
         }
@@ -196,15 +198,11 @@ void processingTask(void *pvParameters) {
 
     float activeX = 0, activeY = 0;
 
-    bool allowMovement = false;
-
-    if (gestureState == IDLE) {
-      allowMovement = true;
-    }
+    bool allowMovement = (gestureState == IDLE);
 
     // Si el botón lleva mantenido suficiente tiempo,
     // permitimos mover el mouse aunque siga presionado.
-    if (mouseButtonHeld && millis() - buttonHoldStartTime >= ENABLE_MOVEMENT_AFTER) {
+    if (gestureState == WAIT_RETURN && millis() - buttonHoldStartTime >= ENABLE_MOVEMENT_AFTER) {
       allowMovement = true;
     }
 
@@ -236,12 +234,17 @@ void processingTask(void *pvParameters) {
     mouseOutput.moveX = finalX;
     mouseOutput.moveY = finalY;
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    //vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelayUntil( &xNextWakeTime, xPeriod);
+  
   }
 }
 
 
 void sendTask(void *pvParameters) {
+
+    TickType_t xNextWakeTime  = xTaskGetTickCount();
+    const TickType_t xPeriod = pdMS_TO_TICKS(10);
 
   while (true) {
     if (!bleMouse.isConnected()) {
@@ -281,7 +284,9 @@ void sendTask(void *pvParameters) {
         break;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    //vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelayUntil( &xNextWakeTime, xPeriod);
+
   }
 }
 
